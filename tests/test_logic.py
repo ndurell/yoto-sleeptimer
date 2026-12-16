@@ -82,6 +82,30 @@ class DotEnv(unittest.TestCase):
                     os.environ.pop(k, None)
 
 
+class VolumePercent(unittest.TestCase):
+    def _parse(self, raw):
+        from yoto_sleeptimer.config import _optional_percent
+        os.environ["YST_VOL"] = raw
+        try:
+            return _optional_percent("YST_VOL")
+        finally:
+            os.environ.pop("YST_VOL", None)
+
+    def test_blank_means_unchanged(self):
+        self.assertIsNone(self._parse(""))
+        self.assertIsNone(self._parse("  "))
+
+    def test_valid(self):
+        self.assertEqual(self._parse("25"), 25)
+        self.assertEqual(self._parse(" 100 "), 100)
+
+    def test_out_of_range_or_not_a_number(self):
+        from yoto_sleeptimer.config import ConfigError
+        for raw in ("0", "101", "-5", "25%", "loud"):
+            with self.subTest(raw=raw), self.assertRaises(ConfigError):
+                self._parse(raw)
+
+
 class TokenStore(unittest.TestCase):
     def test_atomic_write_is_private(self):
         with tempfile.TemporaryDirectory() as d:

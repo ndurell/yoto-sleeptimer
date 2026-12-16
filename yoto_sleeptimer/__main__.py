@@ -35,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Token file:    {cfg.token_file} "
               f"({'present' if cfg.token_file.exists() else 'missing, run login'})")
         print(f"Sleep timer:   {cfg.sleep_minutes} min")
+        print(f"Volume:        "
+              f"{f'{cfg.volume_percent}% with each timer' if cfg.volume_percent else 'not changed'}")
         print(f"Players:       {', '.join(sorted(cfg.players)) or 'all'}")
         hours = cfg.active_hours
         print(f"Active hours:  {hours.start:%H:%M}-{hours.end:%H:%M}" if hours else

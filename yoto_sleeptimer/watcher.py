@@ -1,5 +1,6 @@
 """Watch live playback on every Yoto player on the account and arm a sleep
-timer whenever one starts playing without a timer already running."""
+timer whenever one starts playing without a timer already running, and
+optionally set its volume at the same moment."""
 from __future__ import annotations
 
 import asyncio
@@ -97,16 +98,30 @@ async def run_once(cfg: Config, session: aiohttp.ClientSession) -> None:
             ):
                 return
             last_arm[pid] = now
+            name = player.device.name
             if cfg.dry_run:
                 log.info("[dry run] would arm a %d-min sleep timer on %s",
-                         cfg.sleep_minutes, player.device.name)
+                         cfg.sleep_minutes, name)
+                if cfg.volume_percent is not None:
+                    log.info("[dry run] would set %s to %d%% volume", name, cfg.volume_percent)
                 return
             try:
                 await client.set_sleep_timer(pid, sleep_seconds)
-                log.info("Armed %d-min sleep timer on %s", cfg.sleep_minutes, player.device.name)
+                log.info("Armed %d-min sleep timer on %s", cfg.sleep_minutes, name)
             except Exception:
                 last_arm.pop(pid, None)  # let the next event try again
-                log.exception("Failed to arm sleep timer on %s", player.device.name)
+                log.exception("Failed to arm sleep timer on %s", name)
+                return
+            if cfg.volume_percent is None:
+                return
+            # Set once, alongside the timer. Anyone can turn it up or down
+            # afterwards; it isn't touched again until the next timer. A
+            # failure here is logged but doesn't undo the timer.
+            try:
+                await client.set_volume(pid, cfg.volume_percent)
+                log.info("Set %s to %d%% volume", name, cfg.volume_percent)
+            except Exception:
+                log.exception("Failed to set volume on %s", name)
 
         disconnected = asyncio.Event()
 
@@ -137,6 +152,8 @@ async def run_once(cfg: Config, session: aiohttp.ClientSession) -> None:
 async def run_forever(cfg: Config) -> None:
     if cfg.dry_run:
         log.info("DRY_RUN is on: timers will be logged, not set.")
+    if cfg.volume_percent is not None:
+        log.info("Setting volume to %d%% with each timer.", cfg.volume_percent)
     if cfg.active_hours:
         log.info("Only arming between %s and %s.",
                  cfg.active_hours.start.strftime("%H:%M"),

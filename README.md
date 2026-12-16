@@ -64,6 +64,10 @@ always on, like a home server, a NAS, a mini PC or a Raspberry Pi. It runs in Do
    each new one, so it keeps working across restarts without signing in
    again.
 
+If `VOLUME_PERCENT` is set, the player's volume is set at the same
+moment as the timer (and only then), so bedtime listening starts at a
+predictable level. Nobody is stopped from changing it afterwards.
+
 The timer starts when playback starts. If a child pauses and presses play
 again after the timer ran out, a fresh timer is set.
 
@@ -209,6 +213,7 @@ All settings go in `.env`. After changing one, run
 | --- | --- | --- |
 | `YOTO_CLIENT_ID` | (required) | Client ID of your Yoto developer app. |
 | `SLEEP_MINUTES` | `90` | Length of the automatic sleep timer, in minutes. |
+| `VOLUME_PERCENT` | not changed | Also set the player's volume to this percentage (1-100) each time a timer is set, e.g. `25`. It's set once, so it can still be turned up or down afterwards. Players have 16 volume steps, so the value is rounded to the nearest one (about 6% apart), and a player's maximum volume limit from the Yoto app still applies. |
 | `PLAYERS` | all players | Only manage these players: comma-separated names (as shown in the Yoto app) or device ids, not case-sensitive. Example: `Bedroom, Playroom`. |
 | `ACTIVE_HOURS` | any time | Only set timers inside this daily window, 24-hour clock, may wrap past midnight. Example: `18:00-07:00` for evenings and nights only, so daytime listening isn't cut off. |
 | `TZ` | `UTC` | Your [time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), used for `ACTIVE_HOURS` and log times. |

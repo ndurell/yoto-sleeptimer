@@ -22,6 +22,7 @@ class Config:
     client_id: str
     data_dir: Path
     sleep_minutes: int
+    volume_percent: Optional[int]
     players: frozenset[str]
     active_hours: Optional[ActiveHours]
     dry_run: bool
@@ -65,6 +66,16 @@ def _int(name: str, default: int, minimum: int = 1) -> int:
     return value
 
 
+def _optional_percent(name: str) -> Optional[int]:
+    """Blank means "not set" (None); otherwise a whole number from 1 to 100."""
+    if not os.environ.get(name, "").strip():
+        return None
+    value = _int(name, 0, minimum=1)
+    if value > 100:
+        raise ConfigError(f"{name} must be at most 100, got {value}")
+    return value
+
+
 def _bool(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -89,6 +100,7 @@ def load(require_client_id: bool = True) -> Config:
         client_id=client_id,
         data_dir=Path(os.environ.get("DATA_DIR", "").strip() or "./data"),
         sleep_minutes=_int("SLEEP_MINUTES", 90),
+        volume_percent=_optional_percent("VOLUME_PERCENT"),
         players=parse_player_filter(os.environ.get("PLAYERS", "")),
         active_hours=active_hours,
         dry_run=_bool("DRY_RUN"),
