@@ -36,6 +36,7 @@ class FakeClient:
     def __init__(self, client_id, session, refresh_hook):
         self.refresh_hook = refresh_hook
         self.armed = []
+        self.volumes = []
         self.players = {
             "p1": NS(device=NS(device_id="p1", name="Bedroom"), last_event=None),
             "p2": NS(device=NS(device_id="p2", name="Playroom"), last_event=None),
@@ -59,6 +60,9 @@ class FakeClient:
 
     async def set_sleep_timer(self, pid, seconds):
         self.armed.append((pid, seconds))
+
+    async def set_volume(self, pid, percent):
+        self.volumes.append((pid, percent))
 
     async def connect_events(self, ids, on_update, on_disconnect):
         self.subscribed = ids
@@ -98,6 +102,37 @@ class RunOnce(unittest.TestCase):
             self.assertEqual(client.subscribed, ["p1"])
             self.assertEqual(client.armed, [("p1", 45 * 60)])
             self.assertEqual(token_store.read(cfg.token_file), "rotated")
+            self.assertEqual(client.volumes, [])  # VOLUME_PERCENT not set
+
+    def test_sets_volume_with_each_timer(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = replace(_cfg(), data_dir=Path(d), volume_percent=25,
+                          players=frozenset({"bedroom"}))
+            token_store.write(cfg.token_file, "original")
+            with self.assertRaisesRegex(RuntimeError, "connection lost"):
+                asyncio.run(watcher.run_once(cfg, session=None))
+            client = FakeClient.instance
+            self.assertEqual(client.armed, [("p1", 90 * 60)])
+            # Once, with the timer: not on the burst, not when a timer is
+            # already running, not on a filtered-out player.
+            self.assertEqual(client.volumes, [("p1", 25)])
+
+    def test_no_volume_when_timer_fails(self):
+        async def fail(pid, seconds):
+            raise OSError("nope")
+        async def scenario(client, on_update):
+            client.set_sleep_timer = fail
+            p1 = client.players["p1"]
+            p1.last_event = NS(playback_status=PlaybackStatus.PLAYING, sleep_timer_active=False)
+            await on_update(p1)
+        FakeClient.scenario = staticmethod(scenario)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = replace(_cfg(), data_dir=Path(d), volume_percent=25)
+            token_store.write(cfg.token_file, "original")
+            with self.assertLogs("yoto-sleeptimer", "ERROR"), \
+                    self.assertRaisesRegex(RuntimeError, "connection lost"):
+                asyncio.run(watcher.run_once(cfg, session=None))
+        self.assertEqual(FakeClient.instance.volumes, [])
 
     def _run(self, scenario):
         FakeClient.scenario = staticmethod(scenario)
@@ -157,6 +192,7 @@ def _cfg():
         client_id="test",
         data_dir=Path("."),
         sleep_minutes=90,
+        volume_percent=None,
         players=frozenset(),
         active_hours=None,
         dry_run=False,
