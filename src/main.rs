@@ -1,24 +1,68 @@
-//! `yoto-sleeptimer [run|check]`. `run` (the default) watches the players
-//! forever; `check` validates settings and the token handoff, then exits.
-//! There is no `login`: sign in with the Python watcher (see the README).
+//! `yoto-sleeptimer [run|login [--force]|check]`. `run` (the default) watches
+//! the players forever, `login` signs in once and saves a refresh token, and
+//! `check` validates the settings and exits.
+use std::io::BufRead;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use yoto_sleeptimer::config::Config;
-use yoto_sleeptimer::run::{token_guard, RunError, Runtime};
-use yoto_sleeptimer::{error, info, log, warn};
+use tokio::sync::mpsc;
+use yoto_sleeptimer::config::{self, Config};
+use yoto_sleeptimer::run::Runtime;
+use yoto_sleeptimer::{error, info, log, login, warn};
 
-/// After Yoto rejects the token, ask again this rarely (a handed-over
-/// token is also picked up by restarting the container).
+/// After Yoto rejects the token, ask again this rarely. Signing in again and
+/// restarting picks up the new token straight away.
 const REJECTED_RETRY: Duration = Duration::from_secs(300);
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    // Same provider for every TLS user in the process (see yoto/mqtt.rs).
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let command = std::env::args().nth(1).unwrap_or_else(|| "run".into());
-    let cfg = match Config::from_env() {
+const USAGE: &str = "\
+usage: yoto-sleeptimer [run | login [--force] | check]
+
+Automatically arm a sleep timer whenever a Yoto player starts playing.
+
+  run      watch the players (default)
+  login    sign in to Yoto and save a refresh token
+           --force  replace an existing token
+  check    validate settings and exit";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Run,
+    Login { force: bool },
+    Check,
+    Help,
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.iter().any(|a| matches!(*a, "-h" | "--help" | "help")) {
+        return Ok(Command::Help);
+    }
+    match args.as_slice() {
+        [] | ["run"] => Ok(Command::Run),
+        ["login"] => Ok(Command::Login { force: false }),
+        ["login", "--force"] => Ok(Command::Login { force: true }),
+        ["check"] => Ok(Command::Check),
+        other => Err(format!("unknown command: {}", other.join(" "))),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match parse_args(&args) {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    // Before any thread starts: this sets environment variables (TZ too).
+    let loaded = config::load_dotenv(Path::new(".env")).and_then(|()| Config::from_env());
+    let cfg = match loaded {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Config error: {e}");
@@ -26,21 +70,53 @@ async fn main() -> ExitCode {
         }
     };
     log::set_level(cfg.log_level);
-    match command.as_str() {
-        "run" => run_forever(cfg).await,
-        "check" => check(&cfg),
-        "-h" | "--help" | "help" => {
-            println!("usage: yoto-sleeptimer [run|check]\n  run    watch the players (default)\n  check  validate settings and exit");
-            ExitCode::SUCCESS
-        }
-        other => {
-            eprintln!("unknown command {other:?}. Use run or check. (Sign in with the Python watcher's login.)");
-            ExitCode::from(2)
-        }
+    if command == Command::Check {
+        check(&cfg);
+        return ExitCode::SUCCESS;
+    }
+
+    // Same provider for every TLS user in the process (see yoto/mqtt.rs).
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("async runtime");
+    match command {
+        Command::Login { force } => runtime.block_on(sign_in(cfg, force)),
+        _ => runtime.block_on(run_forever(cfg)),
     }
 }
 
-fn check(cfg: &Config) -> ExitCode {
+async fn sign_in(cfg: Config, force: bool) -> ExitCode {
+    let (tx, paste) = mpsc::unbounded_channel();
+    // A plain thread, not tokio's stdin: a blocked read cannot be cancelled,
+    // and the runtime would wait for it on exit, so login would hang until
+    // Enter was pressed. This thread is simply abandoned.
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut line = Vec::new();
+        // Ends when no terminal is attached; the callback still works then.
+        while matches!(stdin.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            if tx
+                .send(String::from_utf8_lossy(&line).into_owned())
+                .is_err()
+            {
+                return;
+            }
+            line.clear();
+        }
+    });
+    let signed_in = login::login(&cfg, force, paste, login::TIME_LIMIT, |line| {
+        println!("{line}")
+    });
+    tokio::select! {
+        ok = signed_in => if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE },
+        _ = shutdown() => ExitCode::from(130),
+    }
+}
+
+fn check(cfg: &Config) {
     let token = cfg.token_file();
     let present = std::fs::metadata(&token)
         .map(|m| m.len() > 0)
@@ -52,7 +128,7 @@ fn check(cfg: &Config) -> ExitCode {
         if present {
             "present"
         } else {
-            "missing, hand it over (see the README)"
+            "missing, run login"
         }
     );
     println!("Sleep timer:   {} min", cfg.sleep_minutes);
@@ -82,24 +158,6 @@ fn check(cfg: &Config) -> ExitCode {
         "Broker:        {} ({})",
         cfg.endpoints.mqtt_url, cfg.endpoints.authorizer
     );
-    match (&cfg.other_token_file, token_guard(cfg)) {
-        (None, _) => println!("Other watcher: not checked (YOTO_OTHER_TOKEN_FILE unset)"),
-        (Some(p), Ok(())) => println!(
-            "Other watcher: {} is empty or absent; this watcher may use the token",
-            p.display()
-        ),
-        (Some(_), Err(RunError::OtherWatcherOwnsToken(p))) => {
-            println!("Other watcher: {} holds a token. This watcher will NOT refresh until the handoff is finished.", p.display());
-            return ExitCode::from(3);
-        }
-        (Some(_), Err(e)) => {
-            // Could not check (fail closed): distinct from "Python holds it",
-            // so the handoff script does not mistake it for the normal case.
-            println!("Other watcher: {e}");
-            return ExitCode::from(4);
-        }
-    }
-    ExitCode::SUCCESS
 }
 
 async fn shutdown() {
@@ -129,9 +187,6 @@ async fn run_forever(cfg: Config) -> ExitCode {
             h.start.format("%H:%M"),
             h.end.format("%H:%M")
         );
-    }
-    if cfg.other_token_file.is_none() {
-        warn!("YOTO_OTHER_TOKEN_FILE is unset: not checking whether the Python watcher holds the token.");
     }
     let retry = cfg.retry;
     let mut rt = Runtime::new(cfg);
@@ -173,4 +228,27 @@ async fn stopping(gate: &tokio::sync::Mutex<()>) -> ExitCode {
     };
     info!("Stopping.");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Command, String> {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        parse_args(&args)
+    }
+
+    #[test]
+    fn command_line() {
+        assert_eq!(parse(""), Ok(Command::Run));
+        assert_eq!(parse("run"), Ok(Command::Run));
+        assert_eq!(parse("check"), Ok(Command::Check));
+        assert_eq!(parse("login"), Ok(Command::Login { force: false }));
+        assert_eq!(parse("login --force"), Ok(Command::Login { force: true }));
+        assert_eq!(parse("login --help"), Ok(Command::Help));
+        for bad in ["watch", "login --forse", "run now", "--force"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -1,7 +1,5 @@
 //! Minimal stderr logger: `2026-01-31 19:45:00 INFO message`, filtered by
-//! LOG_LEVEL. Lines at WARN/ERROR are the runtime alerts the README tells you
-//! to grep for. Never log tokens; device ids and names are fine (they are
-//! already in the Python watcher's log).
+//! LOG_LEVEL. Never log tokens; device ids and names are fine.
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -16,9 +14,9 @@ impl Level {
     pub fn parse(raw: &str) -> Option<Level> {
         match raw.trim().to_ascii_uppercase().as_str() {
             "" | "INFO" => Some(Level::Info),
-            "DEBUG" => Some(Level::Debug),
+            "DEBUG" | "NOTSET" => Some(Level::Debug),
             "WARN" | "WARNING" => Some(Level::Warn),
-            "ERROR" | "CRITICAL" => Some(Level::Error),
+            "ERROR" | "CRITICAL" | "FATAL" => Some(Level::Error),
             _ => None,
         }
     }

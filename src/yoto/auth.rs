@@ -1,4 +1,4 @@
-//! OAuth refresh and the refresh-token file.
+//! OAuth token requests and the refresh-token file.
 //!
 //! The refresh token rotates on every refresh: the old one stops working
 //! the moment Yoto hands out the new one. So the new token is written to
@@ -17,7 +17,7 @@ use super::models::TokenResponse;
 
 #[derive(Debug)]
 pub enum AuthError {
-    /// No token file: hand the token over (see the README) or sign in.
+    /// No token file: not signed in yet.
     NoToken(PathBuf),
     EmptyToken(PathBuf),
     /// Yoto refused the refresh token (revoked, already used, or rotated
@@ -49,12 +49,12 @@ impl fmt::Display for AuthError {
     // Never prints a token; Auth0's error text does not contain one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AuthError::NoToken(p) => write!(f, "no refresh token at {}. Hand the token over from the Python watcher (see the README).", p.display()),
-            AuthError::EmptyToken(p) => write!(f, "{} is empty. Hand the token over again (see the README).", p.display()),
-            AuthError::Rejected(why) => write!(f, "Yoto rejected the refresh token ({why}). Sign in again with the Python watcher's login command, then hand the token over."),
-            AuthError::Http(code) => write!(f, "token refresh failed with HTTP {code}"),
-            AuthError::Network(e) => write!(f, "token refresh request failed: {e}"),
-            AuthError::Malformed(e) => write!(f, "token refresh reply was not understood: {e}"),
+            AuthError::NoToken(p) => write!(f, "no refresh token at {}. Run the login step first (see the README).", p.display()),
+            AuthError::EmptyToken(p) => write!(f, "{} is empty. Run the login step again (see the README).", p.display()),
+            AuthError::Rejected(why) => write!(f, "Yoto rejected the refresh token ({why}). Sign in again with login --force (see the README)."),
+            AuthError::Http(code) => write!(f, "token request failed with HTTP {code}"),
+            AuthError::Network(e) => write!(f, "token request failed: {e}"),
+            AuthError::Malformed(e) => write!(f, "token reply was not understood: {e}"),
             AuthError::Persist(e) => write!(f, "got a new refresh token but could not save it ({e}); the old one no longer works. Sign in again."),
         }
     }
@@ -150,6 +150,59 @@ impl AccessToken {
     }
 }
 
+/// POST a form to the token endpoint. An OAuth error in the reply becomes
+/// `Rejected`, whatever the HTTP status.
+async fn token_request(
+    http: &reqwest::Client,
+    ep: &Endpoints,
+    form: &[(&str, &str)],
+) -> Result<TokenResponse, AuthError> {
+    let network = |e: reqwest::Error| AuthError::Network(e.without_url().to_string());
+    let resp = http
+        .post(&ep.token_url)
+        .form(form)
+        .send()
+        .await
+        .map_err(network)?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(network)?;
+    let parsed: Option<TokenResponse> = serde_json::from_slice(&body).ok();
+
+    if let Some(TokenResponse {
+        error: Some(error),
+        error_description,
+        ..
+    }) = &parsed
+    {
+        // invalid_grant = the refresh token or code is dead. Other OAuth
+        // errors (invalid_client, unauthorized_client) are configuration
+        // problems a retry cannot fix either.
+        return Err(AuthError::Rejected(
+            match error_description.as_deref().filter(|d| !d.is_empty()) {
+                Some(why) => format!("{error}: {why}"),
+                None => error.clone(),
+            },
+        ));
+    }
+    if !status.is_success() {
+        return Err(AuthError::Http(status.as_u16()));
+    }
+    parsed.ok_or_else(|| AuthError::Malformed("not the expected JSON".into()))
+}
+
+fn access_token(reply: &TokenResponse, requested_at: Instant) -> Result<AccessToken, AuthError> {
+    let value = reply
+        .access_token
+        .clone()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| AuthError::Malformed("no access_token".into()))?;
+    let ttl = Duration::from_secs(reply.expires_in.unwrap_or(3600));
+    Ok(AccessToken {
+        value,
+        expires_at: requested_at + ttl,
+    })
+}
+
 /// Exchange the stored refresh token for an access token, and save the
 /// rotated refresh token before returning.
 pub async fn refresh(
@@ -160,58 +213,52 @@ pub async fn refresh(
 ) -> Result<AccessToken, AuthError> {
     let refresh_token = store.read()?;
     let started = Instant::now();
-    let resp = http
-        .post(&ep.token_url)
-        .form(&[
-            ("client_id", client_id),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token.as_str()),
-            ("audience", AUDIENCE),
-        ])
-        .send()
-        .await
-        .map_err(|e| AuthError::Network(e.without_url().to_string()))?;
-    let status = resp.status();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| AuthError::Network(e.without_url().to_string()))?;
-    let parsed: Option<TokenResponse> = serde_json::from_slice(&body).ok();
-
-    if let Some(TokenResponse {
-        error: Some(error),
-        error_description,
-        ..
-    }) = &parsed
-    {
-        let why = error_description
-            .as_deref()
-            .filter(|d| !d.is_empty())
-            .unwrap_or(error);
-        // invalid_grant = the refresh token is dead. Other OAuth errors
-        // (invalid_client, unauthorized_client) are configuration problems
-        // a retry cannot fix either.
-        return Err(AuthError::Rejected(format!("{error}: {why}")));
-    }
-    if !status.is_success() {
-        return Err(AuthError::Http(status.as_u16()));
-    }
-    let parsed = parsed.ok_or_else(|| AuthError::Malformed("reply is not JSON".into()))?;
-    let access = parsed
-        .access_token
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| AuthError::Malformed("no access_token".into()))?;
+    let form = [
+        ("client_id", client_id),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token.as_str()),
+        ("audience", AUDIENCE),
+    ];
+    let reply = token_request(http, ep, &form).await?;
+    let access = access_token(&reply, started);
     // Save first. If Yoto ever stops rotating, keep the current one.
-    if let Some(new_refresh) = parsed.refresh_token.filter(|t| !t.is_empty()) {
+    if let Some(new_refresh) = reply.refresh_token.filter(|t| !t.is_empty()) {
         if new_refresh != refresh_token {
             store.write(&new_refresh).map_err(AuthError::Persist)?;
             crate::info!("Refresh token rotated and saved.");
         }
     }
-    let ttl = Duration::from_secs(parsed.expires_in.unwrap_or(3600));
-    Ok(AccessToken {
-        value: access,
-        expires_at: started + ttl,
+    access
+}
+
+/// What a sign-in returns. The refresh token is not saved yet.
+pub struct SignIn {
+    /// `None` when the app does not allow offline access.
+    pub refresh_token: Option<String>,
+    pub access: Result<AccessToken, AuthError>,
+}
+
+/// Exchange the authorization code from the sign-in callback for tokens.
+pub async fn exchange_code(
+    http: &reqwest::Client,
+    ep: &Endpoints,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<SignIn, AuthError> {
+    let started = Instant::now();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("redirect_uri", redirect_uri),
+    ];
+    let reply = token_request(http, ep, &form).await?;
+    Ok(SignIn {
+        access: access_token(&reply, started),
+        refresh_token: reply.refresh_token.filter(|t| !t.is_empty()),
     })
 }
 

@@ -1,5 +1,6 @@
 //! REST: list the account's players.
 use std::fmt;
+use std::time::Duration;
 
 use super::auth::AccessToken;
 use super::endpoints::Endpoints;
@@ -28,6 +29,15 @@ impl fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+/// The HTTP client for every request to Yoto.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("yoto-sleeptimer/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("HTTP client")
+}
 
 pub async fn list_devices(
     http: &reqwest::Client,

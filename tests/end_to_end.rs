@@ -1,6 +1,6 @@
 //! Drive a whole watch session against local fakes: token refresh and
 //! persistence, device list, MQTT connect/subscribe, the events heartbeat,
-//! merged-state arming, cooldown, and the one-token-owner guard.
+//! merged-state arming, cooldown and volume.
 mod fakes;
 
 use std::collections::HashMap;
@@ -18,6 +18,7 @@ use yoto_sleeptimer::yoto::endpoints::Endpoints;
 
 const P1_EVENTS: &str = "device/player-1/data/events";
 const P1_ARM: &str = "device/player-1/command/sleep-timer/set";
+const P1_VOLUME: &str = "device/player-1/command/volume/set";
 const P1_EVENTS_REQ: &str = "device/player-1/command/events/request";
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -44,19 +45,10 @@ impl Rig {
 
     fn runtime(&self, extra: &[(&str, &str)]) -> Runtime {
         let data_dir = self.dir.path().to_str().unwrap().to_string();
-        let other = self
-            .dir
-            .path()
-            .join("python")
-            .join(".refresh_token")
-            .to_str()
-            .unwrap()
-            .to_string();
         let mut env: HashMap<String, String> = [
             ("YOTO_CLIENT_ID", "check-dummy"),
             ("DATA_DIR", data_dir.as_str()),
             ("PLAYERS", "bedroom"),
-            ("YOTO_OTHER_TOKEN_FILE", other.as_str()),
             ("CONNECT_TIMEOUT_SECONDS", "5"),
         ]
         .iter()
@@ -302,6 +294,65 @@ async fn offline_player_state_is_forgotten() {
 }
 
 #[tokio::test]
+async fn a_player_back_online_is_asked_for_a_full_report() {
+    let rig = Rig::new().await;
+    let mut rt = rig.runtime(&[]);
+    rt.mqtt.heartbeat = Duration::from_secs(60);
+    let task = spawn(rt);
+    rig.connected().await;
+    assert_eq!(rig.broker.log().published_to(P1_EVENTS_REQ).len(), 1);
+    rig.broker.publish(
+        "device/player-1/presence",
+        &fixture("mqtt/presence_online.json"),
+    );
+    wait_for("a second events request", WAIT, || {
+        rig.broker.log().published_to(P1_EVENTS_REQ).len() == 2
+    })
+    .await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn volume_is_set_once_with_the_timer() {
+    let rig = Rig::new().await;
+    let task = spawn(rig.runtime(&[("VOLUME_PERCENT", "30")]));
+    rig.connected().await;
+    for _ in 0..2 {
+        rig.broker
+            .publish(P1_EVENTS, &fixture("mqtt/events_full.json"));
+    }
+    settle().await;
+    assert_eq!(rig.arms().len(), 1);
+    // 30% is not one of the player's steps; 32% is the nearest.
+    assert_eq!(
+        rig.broker.log().published_to(P1_VOLUME),
+        vec![(r#"{"volume":32}"#.to_string(), QoS::AtLeastOnce)]
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn volume_stays_within_the_players_own_limit() {
+    let rig = Rig::new().await;
+    let task = spawn(rig.runtime(&[("VOLUME_PERCENT", "80")]));
+    rig.connected().await;
+    rig.broker.publish(P1_EVENTS, r#"{"volumeMax":8}"#);
+    rig.broker
+        .publish(P1_EVENTS, &fixture("mqtt/events_playback_only.json"));
+    rig.broker
+        .publish(P1_EVENTS, &fixture("mqtt/events_timer_only.json"));
+    wait_for("the volume command", WAIT, || {
+        !rig.broker.log().published_to(P1_VOLUME).is_empty()
+    })
+    .await;
+    assert_eq!(
+        rig.broker.log().published_to(P1_VOLUME)[0].0,
+        r#"{"volume":50}"#
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn dry_run_never_publishes_the_command() {
     let rig = Rig::new().await;
     let task = spawn(rig.runtime(&[("DRY_RUN", "1")]));
@@ -332,102 +383,6 @@ async fn reconnect_reuses_the_access_token_instead_of_rotating_again() {
         "one refresh for two connects"
     );
     assert_eq!(rig.http.count("GET", "/device-v2/devices/mine"), 2);
-    task.abort();
-}
-
-#[tokio::test]
-async fn refuses_to_refresh_while_the_python_watcher_owns_the_token() {
-    let rig = Rig::new().await;
-    let python = rig.dir.path().join("python");
-    std::fs::create_dir_all(&python).unwrap();
-    std::fs::write(python.join(".refresh_token"), "fake-python-token").unwrap();
-
-    let (err, mut rt) = tokio::time::timeout(WAIT, spawn(rig.runtime(&[])))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(err, RunError::OtherWatcherOwnsToken(_)), "{err:?}");
-    assert!(err.is_permanent());
-    assert_eq!(
-        rig.http.requests.lock().unwrap().len(),
-        0,
-        "no network call at all"
-    );
-    assert_eq!(
-        std::fs::read_to_string(rig.token_file()).unwrap(),
-        "fake-refresh-1\n",
-        "our token untouched"
-    );
-    assert!(rig.broker.log().connects.is_empty());
-
-    // Handoff finished (Python's file moved away): the next attempt works.
-    std::fs::remove_file(python.join(".refresh_token")).unwrap();
-    let task = tokio::spawn(async move { rt.run_once().await });
-    rig.connected().await;
-    task.abort();
-}
-
-#[tokio::test]
-async fn stops_when_the_python_watcher_gets_a_token_mid_session() {
-    let rig = Rig::new().await;
-    let task = spawn(rig.runtime(&[]));
-    rig.connected().await;
-    let python = rig.dir.path().join("python");
-    std::fs::create_dir_all(&python).unwrap();
-    std::fs::write(python.join(".refresh_token"), "fake-python-token").unwrap();
-    let (err, _) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-    assert!(matches!(err, RunError::OtherWatcherOwnsToken(_)), "{err:?}");
-}
-
-#[tokio::test]
-async fn guard_fails_closed_when_the_python_token_file_cannot_be_checked() {
-    let rig = Rig::new().await;
-    // A directory where the token file should be: not absent, not an
-    // empty file, so the guard must refuse.
-    std::fs::create_dir_all(rig.dir.path().join("python").join(".refresh_token")).unwrap();
-    let (err, _) = tokio::time::timeout(WAIT, spawn(rig.runtime(&[])))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(err, RunError::GuardUnchecked(..)), "{err:?}");
-    assert!(err.is_permanent());
-    assert_eq!(rig.http.requests.lock().unwrap().len(), 0, "no refresh");
-}
-
-#[tokio::test]
-async fn guard_fails_closed_when_the_python_secrets_dir_is_unreadable() {
-    // Root ignores directory permissions, so this case cannot be staged.
-    if is_root() {
-        eprintln!("skipped: running as root");
-        return;
-    }
-    let rig = Rig::new().await;
-    let python = rig.dir.path().join("python");
-    std::fs::create_dir_all(&python).unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let (err, _) = tokio::time::timeout(WAIT, spawn(rig.runtime(&[])))
-        .await
-        .unwrap()
-        .unwrap();
-    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(err, RunError::GuardUnchecked(..)), "{err:?}");
-    assert_eq!(rig.http.requests.lock().unwrap().len(), 0, "no refresh");
-}
-
-fn is_root() -> bool {
-    std::fs::metadata("/proc/self")
-        .map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
-        .unwrap_or(false)
-}
-
-#[tokio::test]
-async fn an_empty_python_token_file_lets_the_watcher_run() {
-    let rig = Rig::new().await;
-    let python = rig.dir.path().join("python");
-    std::fs::create_dir_all(&python).unwrap();
-    std::fs::write(python.join(".refresh_token"), "").unwrap();
-    let task = spawn(rig.runtime(&[]));
-    rig.connected().await;
     task.abort();
 }
 

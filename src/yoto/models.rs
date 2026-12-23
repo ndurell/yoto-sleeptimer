@@ -70,6 +70,8 @@ pub enum Message {
     Patch {
         device_id: String,
         patch: Patch,
+        /// The player's volume limit (0-16 hardware steps), if mentioned.
+        volume_max: Option<u8>,
     },
     Presence {
         device_id: String,
@@ -118,6 +120,7 @@ pub fn parse_message(topic: &str, payload: &[u8]) -> Message {
         TopicKind::Events => Message::Patch {
             device_id,
             patch: patch_from(&obj),
+            volume_max: obj.get("volumeMax").and_then(volume_step),
         },
         // Status payloads may wrap the fields in {"status": {...}}. They do
         // not normally carry playback or the timer flag (yoto_api maps
@@ -130,6 +133,7 @@ pub fn parse_message(topic: &str, payload: &[u8]) -> Message {
             Message::Patch {
                 device_id,
                 patch: patch_from(inner),
+                volume_max: None,
             }
         }
         TopicKind::Presence => Message::Presence {
@@ -157,6 +161,15 @@ fn playback(v: &Value) -> Option<Playback> {
             None
         }
     }
+}
+
+/// A 0-16 hardware volume step, as a number or a string.
+fn volume_step(v: &Value) -> Option<u8> {
+    let n = match v {
+        Value::String(s) => s.trim().parse().ok()?,
+        _ => v.as_u64()?,
+    };
+    u8::try_from(n).ok().filter(|n| *n <= 16)
 }
 
 /// true/false, 0/1, "true"/"1"/"yes". `None` for anything else.
@@ -222,6 +235,23 @@ mod tests {
             patch("device/p1/data/events", r#"{"volume":5}"#),
             Patch::default()
         );
+    }
+
+    #[test]
+    fn volume_limit() {
+        for (raw, want) in [
+            ("16", Some(16)),
+            (r#""8""#, Some(8)),
+            ("0", Some(0)),
+            ("17", None),
+            ("null", None),
+        ] {
+            let json = format!(r#"{{"volumeMax":{raw}}}"#);
+            match parse_message("device/p1/data/events", json.as_bytes()) {
+                Message::Patch { volume_max, .. } => assert_eq!(volume_max, want, "{raw}"),
+                other => panic!("expected a patch, got {other:?}"),
+            }
+        }
     }
 
     #[test]

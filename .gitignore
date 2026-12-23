@@ -4,11 +4,12 @@ data/
 .refresh_token
 *.tmp
 
-# Python
+# Rust
+/target/
+
+# Left over from the Python version
 __pycache__/
-*.py[cod]
 .venv/
-venv/
 
 # OS / editor
 .DS_Store

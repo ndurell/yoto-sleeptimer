@@ -53,7 +53,7 @@ pub struct Policy {
     pub active_hours: Option<ActiveHours>,
     /// A playing player that never reports its timer state is assumed to
     /// have none after this long, or a player that never sends the field
-    /// would never be armed. Same 20 s as the Python watcher.
+    /// would never be armed.
     pub unknown_timer_grace: Duration,
 }
 
@@ -70,6 +70,9 @@ pub enum Decision {
     TimerAlreadyRunning,
     /// Playing, but the timer state has not been reported yet. Wait.
     TimerUnknown,
+    /// The player never reports its timer state, and we already armed it
+    /// since it started playing.
+    AlreadyArmedUnreported,
     CoolingDown,
     OutsideActiveHours,
 }
@@ -94,6 +97,12 @@ pub fn should_arm(
                 .unwrap_or_default();
             if waited < policy.unknown_timer_grace {
                 return Decision::TimerUnknown;
+            }
+            // Only once per stretch of playing: this player never tells us
+            // our timer is running, so arming again and again would push
+            // the end back for as long as it plays.
+            if last_arm >= state.playing_since {
+                return Decision::AlreadyArmedUnreported;
             }
             true
         }
@@ -273,6 +282,30 @@ mod tests {
     }
 
     #[test]
+    fn unreported_timer_is_armed_once_per_stretch_of_playing() {
+        let start = Instant::now();
+        let mut s = state(&[playing()], start);
+        let p = policy();
+        let armed = start + GRACE;
+        // Still playing long after the cooldown: our timer must run out.
+        s.merge(playing(), armed + COOLDOWN);
+        assert_eq!(
+            should_arm(&s, Some(armed), armed + 2 * COOLDOWN, evening(), &p),
+            Decision::AlreadyArmedUnreported
+        );
+        // Stopped and played again: a fresh timer.
+        let again = armed + 3 * COOLDOWN;
+        s.merge(paused(), again);
+        s.merge(playing(), again);
+        assert_eq!(
+            should_arm(&s, Some(armed), again + GRACE, evening(), &p),
+            Decision::Arm {
+                assumed_no_timer: true
+            }
+        );
+    }
+
+    #[test]
     fn cooldown_swallows_a_burst_then_allows_again() {
         let now = Instant::now();
         let s = state(&[playing(), timer(false)], now);
@@ -354,6 +387,8 @@ mod tests {
         assert!(!day.contains(t(17, 0)) && !day.contains(t(8, 59)));
         let all = ActiveHours::parse("00:00-00:00").unwrap().unwrap();
         assert!(all.contains(t(3, 0)));
+        let short = ActiveHours::parse("18:00-7:05").unwrap().unwrap();
+        assert_eq!(short.end, t(7, 5));
         let spaced = ActiveHours::parse(" 18:00 - 07:00 ").unwrap().unwrap();
         assert_eq!(spaced.start, t(18, 0));
         for bad in ["18:00", "25:00-07:00", "evening", "18-07"] {

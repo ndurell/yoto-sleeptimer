@@ -1,7 +1,7 @@
-//! Settings from environment variables. Same names and defaults as the
-//! Python watcher, so docker-compose.yml passes both the same values.
+//! Settings, read from environment variables (and an optional .env file when
+//! running outside Docker). The README's settings table documents them.
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::log::Level;
@@ -10,6 +10,12 @@ use crate::yoto::endpoints::Endpoints;
 
 pub const PLACEHOLDER_CLIENT_ID: &str = "your-client-id-here";
 pub const TOKEN_FILE_NAME: &str = ".refresh_token";
+pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:8787/callback";
+/// Yoto only grants the scopes requested here (ticking them on the app is
+/// not enough), and the watcher must list players and send them commands.
+pub const DEFAULT_SCOPES: &str =
+    "openid profile offline_access family:devices:view family:devices:control";
+pub const DEFAULT_LOGIN_BIND: &str = "127.0.0.1";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -27,9 +33,12 @@ pub struct Config {
     pub connect_timeout: Duration,
     pub retry: Duration,
     pub log_level: Level,
-    /// The other watcher's token file. While it holds a token, this watcher
-    /// refuses to refresh (see "one process per refresh token").
-    pub other_token_file: Option<PathBuf>,
+    /// Login only: the callback URL registered on the Yoto app.
+    pub redirect_uri: String,
+    /// Login only: OAuth scopes to ask for.
+    pub scopes: String,
+    /// Login only: the address the callback listener binds to.
+    pub login_bind: String,
     pub endpoints: Endpoints,
 }
 
@@ -39,7 +48,7 @@ impl Config {
     }
 
     pub fn sleep_seconds(&self) -> u64 {
-        self.sleep_minutes * 60
+        self.sleep_minutes.saturating_mul(60)
     }
 
     pub fn from_env() -> Result<Config, String> {
@@ -53,13 +62,13 @@ impl Config {
             if raw.is_empty() {
                 return Ok(default);
             }
-            let n: u64 = raw
+            let n: i64 = raw
                 .parse()
                 .map_err(|_| format!("{k} must be a whole number, got {raw:?}"))?;
-            if n < min {
-                return Err(format!("{k} must be at least {min}, got {n}"));
-            }
-            Ok(n)
+            u64::try_from(n)
+                .ok()
+                .filter(|n| *n >= min)
+                .ok_or_else(|| format!("{k} must be at least {min}, got {n}"))
         };
 
         let volume_percent = match val("VOLUME_PERCENT") {
@@ -76,8 +85,8 @@ impl Config {
         let client_id = val("YOTO_CLIENT_ID");
         if client_id.is_empty() || client_id == PLACEHOLDER_CLIENT_ID {
             return Err(
-                "YOTO_CLIENT_ID is not set. Put your Yoto app's client ID in .env \
-                        (see the README)."
+                "YOTO_CLIENT_ID is not set. Create an app at https://dashboard.yoto.dev \
+                        and put its client ID in .env (see the README)."
                     .into(),
             );
         }
@@ -85,31 +94,11 @@ impl Config {
         let log_level = Level::parse(&log_raw).ok_or_else(|| {
             format!("LOG_LEVEL {log_raw:?} is not one of DEBUG, INFO, WARNING, ERROR")
         })?;
-        let data_dir = match val("DATA_DIR") {
-            d if d.is_empty() => PathBuf::from("./data"),
-            d => PathBuf::from(d),
+        let or_default = |k: &str, default: &str| match val(k) {
+            v if v.is_empty() => default.to_string(),
+            v => v,
         };
-        // Unset: no guard (local runs; main warns). Set but blank is almost
-        // certainly a broken .env/compose substitution, and silently turning
-        // the one-token-owner guard off would fail open, so refuse it.
-        let other_token_file = match (get("YOTO_OTHER_TOKEN_FILE"), val("YOTO_OTHER_TOKEN_FILE")) {
-            (None, _) => None,
-            (Some(_), p) if p.is_empty() => {
-                return Err(
-                    "YOTO_OTHER_TOKEN_FILE is set but empty. Point it at the Python \
-                            watcher's token file, or unset it to run without the guard."
-                        .into(),
-                )
-            }
-            (Some(_), p) => Some(PathBuf::from(p)),
-        };
-        if let Some(other) = &other_token_file {
-            if *other == data_dir.join(TOKEN_FILE_NAME) {
-                return Err("YOTO_OTHER_TOKEN_FILE is this watcher's own token file. \
-                            Give the Rust watcher its own DATA_DIR."
-                    .into());
-            }
-        }
+        let data_dir = PathBuf::from(or_default("DATA_DIR", "./data"));
         let flag = |k: &str| {
             matches!(
                 val(k).to_ascii_lowercase().as_str(),
@@ -133,7 +122,9 @@ impl Config {
             connect_timeout: Duration::from_secs(int("CONNECT_TIMEOUT_SECONDS", 180, 1)?),
             retry: Duration::from_secs(int("RETRY_SECONDS", 30, 1)?),
             log_level,
-            other_token_file,
+            redirect_uri: or_default("YOTO_REDIRECT_URI", DEFAULT_REDIRECT_URI),
+            scopes: or_default("YOTO_SCOPES", DEFAULT_SCOPES),
+            login_bind: or_default("LOGIN_BIND", DEFAULT_LOGIN_BIND),
             endpoints: Endpoints::from_lookup(&get),
         })
     }
@@ -144,6 +135,50 @@ impl Config {
             || self.players.contains(&device_id.to_lowercase())
             || self.players.contains(&name.to_lowercase())
     }
+}
+
+/// `KEY=value` lines. Whole-line comments are skipped, matching quotes are
+/// removed, and ` #` starts a comment in an unquoted value.
+fn parse_dotenv(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('#') || line.contains('\0') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            continue;
+        }
+        let unquoted = ['\'', '"']
+            .iter()
+            .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q));
+        let value = match unquoted {
+            Some(inner) => inner,
+            None => value.split(" #").next().unwrap_or_default().trim_end(),
+        };
+        out.push((key.to_string(), value.to_string()));
+    }
+    out
+}
+
+/// Put the settings from a .env file into the environment, for runs outside
+/// Docker (Compose reads .env itself). Real environment variables win, and a
+/// missing file is fine. Call it before starting any threads.
+pub fn load_dotenv(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for (key, value) in parse_dotenv(&text) {
+        if std::env::var_os(&key).is_none() {
+            std::env::set_var(key, value);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -160,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_python_watcher() {
+    fn defaults() {
         let c = load(&[("YOTO_CLIENT_ID", "check-dummy")]).unwrap();
         assert_eq!(c.sleep_minutes, 90);
         assert_eq!(c.sleep_seconds(), 5400);
@@ -173,7 +208,12 @@ mod tests {
         assert_eq!(c.volume_percent, None);
         assert_eq!(c.log_level, Level::Info);
         assert_eq!(c.token_file(), PathBuf::from("./data/.refresh_token"));
-        assert_eq!(c.other_token_file, None);
+        assert_eq!(c.redirect_uri, "http://127.0.0.1:8787/callback");
+        assert_eq!(
+            c.scopes,
+            "openid profile offline_access family:devices:view family:devices:control"
+        );
+        assert_eq!(c.login_bind, "127.0.0.1");
         assert_eq!(c.endpoints, Endpoints::production());
     }
 
@@ -196,7 +236,9 @@ mod tests {
             ("REARM_COOLDOWN_SECONDS", "0"),
             ("LOG_LEVEL", "debug"),
             ("DATA_DIR", "/data"),
-            ("YOTO_OTHER_TOKEN_FILE", "/python-token/.refresh_token"),
+            ("LOGIN_BIND", "0.0.0.0"),
+            ("YOTO_REDIRECT_URI", "http://127.0.0.1:9000/cb"),
+            ("YOTO_SCOPES", " offline_access "),
         ])
         .unwrap();
         assert_eq!(c.sleep_seconds(), 2700);
@@ -209,10 +251,9 @@ mod tests {
         assert_eq!(c.cooldown, Duration::ZERO);
         assert_eq!(c.log_level, Level::Debug);
         assert_eq!(c.token_file(), PathBuf::from("/data/.refresh_token"));
-        assert_eq!(
-            c.other_token_file,
-            Some(PathBuf::from("/python-token/.refresh_token"))
-        );
+        assert_eq!(c.login_bind, "0.0.0.0");
+        assert_eq!(c.redirect_uri, "http://127.0.0.1:9000/cb");
+        assert_eq!(c.scopes, "offline_access");
     }
 
     #[test]
@@ -234,27 +275,41 @@ mod tests {
         }
     }
 
+    /// `.env.example` copied as is (plus a client ID) must load: every line
+    /// it ships with, including the blank ones, is a valid setting.
     #[test]
-    fn other_token_file_cannot_be_our_own() {
-        let err = load(&[
-            ("YOTO_CLIENT_ID", "check-dummy"),
-            ("DATA_DIR", "/data"),
-            ("YOTO_OTHER_TOKEN_FILE", "/data/.refresh_token"),
-        ])
-        .unwrap_err();
-        assert!(err.contains("own token file"), "{err}");
+    fn env_example_is_valid() {
+        let example = include_str!("../.env.example");
+        let pairs = parse_dotenv(example);
+        let get = |k: &str| {
+            if k == "YOTO_CLIENT_ID" {
+                return Some("check-dummy".to_string());
+            }
+            pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let c = Config::from_lookup(get).unwrap();
+        assert_eq!(c.sleep_minutes, 90);
+        assert_eq!(c.volume_percent, None);
+        assert!(c.players.is_empty() && c.active_hours.is_none() && !c.dry_run);
     }
 
     #[test]
-    fn other_token_file_set_but_empty_is_refused() {
-        for blank in ["", "  "] {
-            let err = load(&[
-                ("YOTO_CLIENT_ID", "check-dummy"),
-                ("YOTO_OTHER_TOKEN_FILE", blank),
-            ])
-            .unwrap_err();
-            assert!(err.contains("set but empty"), "{err}");
-        }
+    fn dotenv_utf8_quotes_and_inline_comments() {
+        let text = "# comment\nA=B\u{e9}b\u{e9}\r\nB = Europe/London   # zone\n\
+                    C='has # hash'\nD=a#b\nE=\"x\"\nF=\nnot a setting\n=no name\n";
+        let got = parse_dotenv(text);
+        let got: Vec<(&str, &str)> = got.iter().map(|(k, v)| (&**k, &**v)).collect();
+        assert_eq!(
+            got,
+            [
+                ("A", "B\u{e9}b\u{e9}"),
+                ("B", "Europe/London"),
+                ("C", "has # hash"),
+                ("D", "a#b"),
+                ("E", "x"),
+                ("F", ""),
+            ]
+        );
     }
 
     #[test]

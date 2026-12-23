@@ -218,7 +218,7 @@ impl Connection {
                 },
                 _ = sleep_until(heartbeat_due.unwrap_or_else(Instant::now)), if heartbeat_due.is_some() => {
                     crate::debug!("Events heartbeat for {} player(s).", self.players.len());
-                    self.request_events()?;
+                    self.request_all_events()?;
                     self.next_heartbeat = Some(Instant::now() + self.heartbeat);
                 }
             }
@@ -235,23 +235,25 @@ impl Connection {
         }
         // Ask for events now (the reply is a full report, which seeds the
         // merged state) and then every `heartbeat`.
-        self.request_events()?;
+        self.request_all_events()?;
         self.next_heartbeat = Some(Instant::now() + self.heartbeat);
         Ok(())
     }
 
-    fn request_events(&self) -> Result<(), MqttError> {
-        for player in &self.players {
-            self.client
-                .try_publish(
-                    endpoints::events_request(player),
-                    QOS,
-                    false,
-                    Vec::<u8>::new(),
-                )
-                .map_err(|e| MqttError::Queue(e.to_string()))?;
-        }
-        Ok(())
+    fn request_all_events(&self) -> Result<(), MqttError> {
+        self.players.iter().try_for_each(|p| self.request_events(p))
+    }
+
+    /// Ask one player for a full events report.
+    pub fn request_events(&self, device_id: &str) -> Result<(), MqttError> {
+        self.client
+            .try_publish(
+                endpoints::events_request(device_id),
+                QOS,
+                false,
+                Vec::<u8>::new(),
+            )
+            .map_err(|e| MqttError::Queue(e.to_string()))
     }
 
     /// Queue `{"seconds": N}` on the player's sleep-timer topic.
@@ -263,8 +265,16 @@ impl Connection {
     }
 
     /// `percent` is 0-100; it is snapped to the nearest of the player's 16
-    /// steps before sending, as yoto_api does.
-    pub fn set_volume(&self, device_id: &str, percent: u8) -> Result<(), MqttError> {
+    /// steps before sending, and kept within the player's own limit
+    /// (`max_step`, 0-16) if it reported one, as yoto_api does.
+    pub fn set_volume(
+        &self,
+        device_id: &str,
+        percent: u8,
+        max_step: Option<u8>,
+    ) -> Result<(), MqttError> {
+        let limit = max_step.map_or(100, step_to_percent);
+        let percent = percent.min(limit);
         let payload = serde_json::json!({ "volume": volume_step_percent(percent) }).to_string();
         self.client
             .try_publish(endpoints::volume_set(device_id), QOS, false, payload)
@@ -285,6 +295,11 @@ pub fn volume_step_percent(percent: u8) -> u8 {
         .iter()
         .min_by_key(|&&s| (s.abs_diff(p), s))
         .expect("table is not empty")
+}
+
+/// The percentage of a 0-16 hardware step.
+fn step_to_percent(step: u8) -> u8 {
+    VOLUME_STEPS[usize::from(step).min(VOLUME_STEPS.len() - 1)]
 }
 
 fn classify(e: String) -> MqttError {

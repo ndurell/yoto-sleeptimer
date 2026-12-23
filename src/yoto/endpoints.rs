@@ -1,8 +1,10 @@
-//! URLs, broker host, authorizer name and topic builders, from yoto_api
-//! 4.5.1 (the library the Python watcher pins). The broker host and the
-//! authorizer name are hardcoded upstream too; YOTO_MQTT_HOST and
+//! URLs, broker host, authorizer name and topic builders, taken from the
+//! community yoto_api library (https://github.com/cdnninja/yoto_api, version
+//! 4.5.1). The broker host and the authorizer name are hardcoded there too;
+//! YOTO_MQTT_HOST and
 //! YOTO_MQTT_AUTHORIZER override them without a rebuild.
 
+pub const AUTHORIZE_URL: &str = "https://login.yotoplay.com/authorize";
 pub const TOKEN_URL: &str = "https://login.yotoplay.com/oauth/token";
 pub const API_BASE: &str = "https://api.yotoplay.com";
 /// OAuth audience; also the API base.

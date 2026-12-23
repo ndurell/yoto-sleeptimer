@@ -14,7 +14,9 @@ fn msg(topic: &str, file: &str) -> Message {
 
 fn patch(topic: &str, file: &str) -> Patch {
     match msg(topic, file) {
-        Message::Patch { device_id, patch } => {
+        Message::Patch {
+            device_id, patch, ..
+        } => {
             assert_eq!(device_id, "player-1");
             patch
         }
@@ -110,7 +112,10 @@ fn replayed_sequence_merges_into_one_state() {
         "events_volume_only.json",
         "events_timer_only.json",
     ] {
-        if let Message::Patch { device_id, patch } = msg(EVENTS, file) {
+        if let Message::Patch {
+            device_id, patch, ..
+        } = msg(EVENTS, file)
+        {
             players.merge(&device_id, patch, now);
         }
     }
@@ -119,7 +124,10 @@ fn replayed_sequence_merges_into_one_state() {
     assert_eq!(s.timer_active, Some(false));
     // A user sets a timer in the app, then playback continues.
     for file in ["events_timer_active_only.json", "events_playback_only.json"] {
-        if let Message::Patch { device_id, patch } = msg(EVENTS, file) {
+        if let Message::Patch {
+            device_id, patch, ..
+        } = msg(EVENTS, file)
+        {
             players.merge(&device_id, patch, now);
         }
     }

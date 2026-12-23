@@ -1,60 +1,59 @@
 # syntax=docker/dockerfile:1
-# The builder runs on the machine's own
-# CPU and cross-compiles for the image architecture with Debian's aarch64
-# gcc, so CI's arm64 job never compiles Rust under QEMU and no third-party
-# toolchain is downloaded. TLS roots are compiled in (webpki-roots), crypto
-# is ring (plain C, cross-compiles with gcc), so the final image needs no
-# CA bundle. Numeric uid 1234 does not need an /etc/passwd entry; compose
-# replaces it with PUID:PGID.
-#
-# BuildKit cache mounts keep the cargo registry and the target dir between
-# builds, so a code-only change recompiles this crate, not every
-# dependency. They live in the builder's cache, never in the image.
 
+# The builder always runs on the machine's own CPU and cross-compiles for
+# the image's architecture with Debian's gcc, so building for arm64 on an
+# amd64 machine (as CI does) never compiles Rust under emulation.
 FROM --platform=$BUILDPLATFORM rust:1.100.1-bookworm AS builder
+ARG BUILDARCH
 ARG TARGETARCH
 WORKDIR /src
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        gcc-aarch64-linux-gnu \
-        libc6-dev-arm64-cross \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-gnu; gcc=x86-64-linux-gnu ;; \
+      arm64) target=aarch64-unknown-linux-gnu; gcc=aarch64-linux-gnu ;; \
+      *) echo "unsupported architecture: $TARGETARCH (need amd64 or arm64)" >&2; exit 1 ;; \
+    esac; \
+    echo "$target" > /target; \
+    if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends "gcc-$gcc" "libc6-dev-$TARGETARCH-cross"; \
+      rm -rf /var/lib/apt/lists/*; \
+      rustup target add "$target"; \
+    fi
 
-RUN case "${TARGETARCH:-amd64}" in \
-      arm64) rustup target add aarch64-unknown-linux-gnu ;; \
-      amd64) rustup target add x86_64-unknown-linux-gnu ;; \
-      *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
-    esac
+# Only used for the architecture that is not the builder's own.
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+    CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-# The binary is copied out of the cached target dir in the same step,
-# because a cache mount is not part of the layer.
-RUN --mount=type=cache,id=yoto-rs-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=yoto-rs-target-${TARGETARCH},target=/src/target \
-    mkdir -p /out \
-    && case "${TARGETARCH:-amd64}" in \
-      arm64) \
-        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-               CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-        && cargo build --locked --release --target aarch64-unknown-linux-gnu \
-        && cp target/aarch64-unknown-linux-gnu/release/yoto-sleeptimer /out/yoto-sleeptimer \
-        ;; \
-      *) \
-        cargo build --locked --release --target x86_64-unknown-linux-gnu \
-        && cp target/x86_64-unknown-linux-gnu/release/yoto-sleeptimer /out/yoto-sleeptimer \
-        ;; \
-    esac
+# Cache mounts keep downloaded crates and compiled dependencies between
+# builds, so an update recompiles only this program. They live in the
+# builder's cache, never in the image, so the binary is copied out in the
+# same step. `touch` makes cargo rebuild it whatever the files' dates say.
+RUN --mount=type=cache,id=yoto-sleeptimer-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=yoto-sleeptimer-target-$TARGETARCH,target=/src/target,sharing=locked \
+    set -eu; \
+    target="$(cat /target)"; \
+    find src -name '*.rs' -exec touch {} +; \
+    cargo build --locked --release --target "$target"; \
+    cp "target/$target/release/yoto-sleeptimer" /yoto-sleeptimer
 
-# bookworm-slim already has tzdata, so ACTIVE_HOURS and log times follow
-# TZ like the Python watcher, and this stage needs no apt-get (nothing runs
-# under QEMU when building for arm64).
+# Nothing is run in this stage, so it needs no emulation either. The base
+# image has the time zone database that TZ needs, and the TLS root
+# certificates are compiled into the program.
 FROM debian:bookworm-slim
-COPY --from=builder /out/yoto-sleeptimer /usr/local/bin/yoto-sleeptimer
-ENV DATA_DIR=/data
-USER 1234:1234
+COPY --from=builder --chmod=755 /yoto-sleeptimer /usr/local/bin/yoto-sleeptimer
+ENV DATA_DIR=/data \
+    LOGIN_BIND=0.0.0.0
+
+# No secrets in the image: the client ID comes from the environment and the
+# refresh token lives in the /data volume. It runs as any user; compose sets
+# PUID:PGID.
 VOLUME /data
 ENTRYPOINT ["/usr/local/bin/yoto-sleeptimer"]
 CMD ["run"]
