@@ -498,7 +498,7 @@ the names it found. Use one of those exactly (case doesn't matter).
 - Set `LOG_LEVEL=DEBUG`, `docker compose up -d`, press play, and look at
   `docker compose logs`.
 
-**`Live connection dropped` / `timed out` now and then**: normal on home
+**`Watcher stopped: MQTT connection` now and then**: normal on home
 internet; it reconnects by itself after `RETRY_SECONDS`. It's only a
 problem if it never gets back to `Connected`.
 

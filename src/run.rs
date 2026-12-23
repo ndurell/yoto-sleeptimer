@@ -162,6 +162,9 @@ impl Runtime {
             other => other?,
         };
         if devices.is_empty() {
+            // Read the token file again next time, in case of a new sign-in
+            // with the right account.
+            self.access = None;
             return Err(RunError::Players(
                 "no Yoto players found on this account".into(),
             ));
