@@ -15,6 +15,7 @@ use yoto_sleeptimer::config::Config;
 use yoto_sleeptimer::run::{RunError, Runtime};
 use yoto_sleeptimer::yoto::auth::AuthError;
 use yoto_sleeptimer::yoto::endpoints::Endpoints;
+use yoto_sleeptimer::yoto::mqtt::MqttError;
 
 const P1_EVENTS: &str = "device/player-1/data/events";
 const P1_ARM: &str = "device/player-1/command/sleep-timer/set";
@@ -429,6 +430,59 @@ async fn cancelling_mid_refresh_still_saves_the_rotated_token() {
         rig.broker.log().connects.is_empty(),
         "session itself did stop"
     );
+}
+
+#[tokio::test]
+async fn refused_live_events_end_the_session() {
+    let rig = Rig::new().await;
+    rig.broker.refuse.lock().unwrap().topic = Some(P1_EVENTS.into());
+    let (err, _) = tokio::time::timeout(WAIT, spawn(rig.runtime(&[])))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&err, RunError::Mqtt(MqttError::Subscribe(t)) if t == P1_EVENTS),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn other_refused_topics_do_not_stop_the_timers() {
+    let rig = Rig::new().await;
+    rig.broker.refuse.lock().unwrap().topic = Some("device/player-1/status/full".into());
+    let task = spawn(rig.runtime(&[]));
+    rig.connected().await;
+    settle().await;
+    rig.broker
+        .publish(P1_EVENTS, &fixture("mqtt/events_full.json"));
+    wait_for("the arm command", WAIT, || !rig.arms().is_empty()).await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn only_a_refused_login_drops_the_access_token() {
+    let rig = Rig::new().await;
+    // Nothing listens here: "connection refused", but not by the broker.
+    let mut rt = rig.runtime(&[]);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    rt.cfg.endpoints.mqtt_url = format!("tcp://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let err = rt.run_once().await;
+    assert!(
+        matches!(err, RunError::Mqtt(MqttError::Connection(_))),
+        "{err:?}"
+    );
+
+    rt.cfg.endpoints.mqtt_url = rig.broker.url.clone();
+    rig.broker.refuse.lock().unwrap().login = true;
+    let err = rt.run_once().await;
+    assert!(
+        matches!(err, RunError::Mqtt(MqttError::Refused(_))),
+        "{err:?}"
+    );
+    assert_eq!(rig.http.count("POST", "/oauth/token"), 1, "token kept");
+    rt.run_once().await;
+    assert_eq!(rig.http.count("POST", "/oauth/token"), 2, "token dropped");
 }
 
 #[tokio::test]

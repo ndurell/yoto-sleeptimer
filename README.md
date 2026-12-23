@@ -244,7 +244,7 @@ All settings go in `.env`. After changing one, run
 | `YOTO_REDIRECT_URI` | `http://127.0.0.1:8787/callback` | Login only. Must match the callback URL registered on your Yoto app. |
 | `YOTO_SCOPES` | `openid profile offline_access family:devices:view family:devices:control` | Login only. OAuth scopes to request. Yoto grants a token only the scopes asked for here, so keep the device ones. |
 | `LOGIN_BIND` | `127.0.0.1` (`0.0.0.0` in Docker) | Login only. The address `login` listens on for the callback. In Docker the published port (`-p 127.0.0.1:8787:8787`) decides who can reach it. |
-| `YOTO_MQTT_HOST`, `YOTO_MQTT_AUTHORIZER` | built in | Yoto's live-event server and its login method. Only needed if Yoto changes them before this project catches up. |
+| `YOTO_MQTT_HOST`, `YOTO_MQTT_AUTHORIZER` | built in | Yoto's live-event server and its login method. Only needed if Yoto changes them before this project catches up. That server is sent your access token, so only enter one that belongs to Yoto. |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Where the refresh token is kept. |
 
 To check your settings without starting anything:
@@ -368,6 +368,7 @@ services:
     image: yoto-sleeptimer:local
     container_name: yoto-sleeptimer
     restart: unless-stopped
+    stop_grace_period: 40s   # time to save a new token when stopped
     user: "${PUID:-1000}:${PGID:-1000}"
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]

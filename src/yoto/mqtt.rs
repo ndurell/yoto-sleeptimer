@@ -6,19 +6,20 @@
 //! reconnect needs a fresh token, and the caller (main's retry loop) gets
 //! one. When the connection drops, `next` returns an error and the caller
 //! builds a new `Connection`.
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rumqttc::{
-    AsyncClient, ConnectReturnCode, Event as RawEvent, MqttOptions, Packet, QoS, TlsConfiguration,
-    Transport,
+    AsyncClient, ConnectReturnCode, ConnectionError, Event as RawEvent, MqttOptions, Outgoing,
+    Packet, QoS, SubAck, SubscribeReasonCode, TlsConfiguration, Transport,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
-use super::endpoints::{self, Endpoints};
+use super::endpoints::{self, Endpoints, TopicKind};
 use super::models::{parse_message, Message};
 
 /// Yoto stops sending `data/events` about 5 minutes after the last events
@@ -56,6 +57,8 @@ pub enum MqttError {
     Connection(String),
     /// Refused at CONNACK (bad or expired token, wrong authorizer).
     Refused(String),
+    /// The broker will not send us this topic, and we cannot work without it.
+    Subscribe(String),
     /// Could not queue a subscribe or publish.
     Queue(String),
 }
@@ -66,6 +69,7 @@ impl fmt::Display for MqttError {
             MqttError::Config(e) => write!(f, "MQTT settings: {e}"),
             MqttError::Connection(e) => write!(f, "MQTT connection: {e}"),
             MqttError::Refused(e) => write!(f, "MQTT broker refused the connection: {e}"),
+            MqttError::Subscribe(t) => write!(f, "MQTT broker refused the subscription to {t}"),
             MqttError::Queue(e) => write!(f, "MQTT request could not be queued: {e}"),
         }
     }
@@ -82,11 +86,15 @@ pub enum Event {
 
 pub struct Connection {
     client: AsyncClient,
-    events: mpsc::Receiver<Result<RawEvent, String>>,
+    events: mpsc::Receiver<Result<RawEvent, ConnectionError>>,
     driver: JoinHandle<()>,
     players: Vec<String>,
     heartbeat: Duration,
     next_heartbeat: Option<Instant>,
+    /// Topics asked for but not sent yet, in order.
+    unsent_topics: VecDeque<String>,
+    /// Topics sent, by packet id, until the broker answers.
+    unanswered_topics: HashMap<u16, String>,
 }
 
 impl Drop for Connection {
@@ -179,7 +187,7 @@ impl Connection {
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(e.to_string())).await;
+                        let _ = tx.send(Err(e)).await;
                         return;
                     }
                 }
@@ -192,6 +200,8 @@ impl Connection {
             players,
             heartbeat: settings.heartbeat,
             next_heartbeat: None,
+            unsent_topics: VecDeque::new(),
+            unanswered_topics: HashMap::new(),
         })
     }
 
@@ -214,6 +224,12 @@ impl Connection {
                     Some(Ok(RawEvent::Incoming(Packet::Publish(p)))) => {
                         return Ok(Event::Message(parse_message(&p.topic, &p.payload)));
                     }
+                    Some(Ok(RawEvent::Outgoing(Outgoing::Subscribe(id)))) => {
+                        if let Some(topic) = self.unsent_topics.pop_front() {
+                            self.unanswered_topics.insert(id, topic);
+                        }
+                    }
+                    Some(Ok(RawEvent::Incoming(Packet::SubAck(ack)))) => self.on_suback(&ack)?,
                     Some(Ok(_)) => continue,
                 },
                 _ = sleep_until(heartbeat_due.unwrap_or_else(Instant::now)), if heartbeat_due.is_some() => {
@@ -229,8 +245,9 @@ impl Connection {
         for player in &self.players {
             for topic in endpoints::subscriptions(player) {
                 self.client
-                    .try_subscribe(topic, QOS)
+                    .try_subscribe(topic.clone(), QOS)
                     .map_err(|e| MqttError::Queue(e.to_string()))?;
+                self.unsent_topics.push_back(topic);
             }
         }
         // Ask for events now (the reply is a full report, which seeds the
@@ -238,6 +255,25 @@ impl Connection {
         self.request_all_events()?;
         self.next_heartbeat = Some(Instant::now() + self.heartbeat);
         Ok(())
+    }
+
+    /// Without a player's live events we would sit there connected and never
+    /// set a timer, so that is an error. The other topics only add detail.
+    fn on_suback(&mut self, ack: &SubAck) -> Result<(), MqttError> {
+        let topic = self.unanswered_topics.remove(&ack.pkid);
+        if !ack.return_codes.contains(&SubscribeReasonCode::Failure) {
+            return Ok(());
+        }
+        let topic = topic.unwrap_or_else(|| "an unknown topic".into());
+        match endpoints::parse_topic(&topic) {
+            Some((_, Ok(kind))) if kind != TopicKind::Events => {
+                crate::warn!(
+                    "The MQTT broker refused the subscription to {topic}; going on without it."
+                );
+                Ok(())
+            }
+            _ => Err(MqttError::Subscribe(topic)),
+        }
     }
 
     fn request_all_events(&self) -> Result<(), MqttError> {
@@ -302,11 +338,12 @@ fn step_to_percent(step: u8) -> u8 {
     VOLUME_STEPS[usize::from(step).min(VOLUME_STEPS.len() - 1)]
 }
 
-fn classify(e: String) -> MqttError {
-    if e.contains("refused") || e.contains("Refused") {
-        MqttError::Refused(e)
-    } else {
-        MqttError::Connection(e)
+/// Only the broker's own answer counts as refused, not a TCP "connection
+/// refused": that says nothing about the token.
+fn classify(e: ConnectionError) -> MqttError {
+    match e {
+        ConnectionError::ConnectionRefused(code) => MqttError::Refused(format!("{code:?}")),
+        other => MqttError::Connection(other.to_string()),
     }
 }
 

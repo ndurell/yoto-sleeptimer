@@ -201,9 +201,17 @@ enum Cmd {
     DropConnection,
 }
 
+/// What the broker says no to.
+#[derive(Default)]
+pub struct Refuse {
+    pub login: bool,
+    pub topic: Option<String>,
+}
+
 pub struct FakeBroker {
     pub url: String,
     pub log: Arc<Mutex<BrokerLog>>,
+    pub refuse: Arc<Mutex<Refuse>>,
     cmds: mpsc::UnboundedSender<Cmd>,
 }
 
@@ -214,18 +222,25 @@ impl FakeBroker {
         let log = Arc::new(Mutex::new(BrokerLog::default()));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let l = log.clone();
+        let refuse = Arc::new(Mutex::new(Refuse::default()));
+        let no = refuse.clone();
         tokio::spawn(async move {
             // One client at a time, like the watcher.
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                if serve_mqtt(stream, &l, &mut rx).await.is_none() {
+                if serve_mqtt(stream, &l, &no, &mut rx).await.is_none() {
                     return;
                 }
             }
         });
-        FakeBroker { url, log, cmds: tx }
+        FakeBroker {
+            url,
+            log,
+            refuse,
+            cmds: tx,
+        }
     }
 
     /// Send a message to the connected client, as a player would.
@@ -246,6 +261,7 @@ impl FakeBroker {
 async fn serve_mqtt(
     mut stream: TcpStream,
     log: &Arc<Mutex<BrokerLog>>,
+    refuse: &Arc<Mutex<Refuse>>,
     cmds: &mut mpsc::UnboundedReceiver<Cmd>,
 ) -> Option<()> {
     let mut inbuf = BytesMut::new();
@@ -262,7 +278,12 @@ async fn serve_mqtt(
                             .map(|l| (l.username, l.password))
                             .unwrap_or_default();
                         log.lock().unwrap().connects.push(login);
-                        Packet::ConnAck(ConnAck::new(ConnectReturnCode::Success, false))
+                        let code = if refuse.lock().unwrap().login {
+                            ConnectReturnCode::NotAuthorized
+                        } else {
+                            ConnectReturnCode::Success
+                        };
+                        Packet::ConnAck(ConnAck::new(code, false))
                             .write(&mut out, 1 << 20)
                             .ok()?;
                     }
@@ -270,7 +291,10 @@ async fn serve_mqtt(
                         let codes = s
                             .filters
                             .iter()
-                            .map(|f| SubscribeReasonCode::Success(f.qos))
+                            .map(|f| match &refuse.lock().unwrap().topic {
+                                Some(t) if *t == f.path => SubscribeReasonCode::Failure,
+                                _ => SubscribeReasonCode::Success(f.qos),
+                            })
                             .collect();
                         log.lock()
                             .unwrap()
