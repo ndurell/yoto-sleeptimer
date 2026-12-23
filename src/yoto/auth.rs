@@ -151,7 +151,7 @@ impl AccessToken {
 }
 
 /// POST a form to the token endpoint. An OAuth error in the reply becomes
-/// `Rejected`, whatever the HTTP status.
+/// `Rejected`, unless the status says the trouble is on the server's side.
 async fn token_request(
     http: &reqwest::Client,
     ep: &Endpoints,
@@ -165,6 +165,11 @@ async fn token_request(
         .await
         .map_err(network)?;
     let status = resp.status();
+    // Rate limits and server errors pass by themselves, even when their reply
+    // looks like an OAuth error. The sign-in itself is still good.
+    if status.as_u16() == 429 || status.is_server_error() {
+        return Err(AuthError::Http(status.as_u16()));
+    }
     let body = resp.bytes().await.map_err(network)?;
     let parsed: Option<TokenResponse> = serde_json::from_slice(&body).ok();
 

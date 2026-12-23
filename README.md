@@ -69,7 +69,8 @@ With Docker it's the usual two commands, and your settings and sign-in are kept.
    a player has a timer set in the app but doesn't report it within those
    20 seconds, that timer is replaced with the automatic one. Connected
    players normally report within a few seconds. A player that never
-   reports gets one timer each time it starts playing.
+   reports gets one timer each time it starts playing, and a new one if
+   the connection to Yoto drops or the player goes offline in between.
 4. It won't set a timer on the same player again for 2 minutes (one press
    of play can send a burst of events), and it never replaces a timer the
    player has reported as running.
@@ -292,7 +293,9 @@ docker compose up -d --build
 
 The same goes if it's one service in a bigger compose file: update the
 subfolder and rebuild. The image is built for 64-bit Intel/AMD and 64-bit ARM
-only.
+only. On a 32-bit system, such as 32-bit Raspberry Pi OS, the build stops with
+"unsupported architecture". Stay on the last Python commit there (see "To go
+back" below).
 
 **Without Docker**, there's no Python program to start any more. Build the
 new one as in [Running without Docker](#running-without-docker), and in your

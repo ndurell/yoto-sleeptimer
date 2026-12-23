@@ -432,6 +432,24 @@ async fn cancelling_mid_refresh_still_saves_the_rotated_token() {
 }
 
 #[tokio::test]
+async fn a_busy_or_broken_token_server_is_not_a_dead_sign_in() {
+    for status in [429, 503] {
+        let rig = Rig::new().await;
+        *rig.http.token_reply.lock().unwrap() =
+            (status, r#"{"error":"temporarily_unavailable"}"#.to_string());
+        let (err, _) = tokio::time::timeout(WAIT, spawn(rig.runtime(&[])))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(err, RunError::Auth(AuthError::Http(code)) if code == status),
+            "{err:?}"
+        );
+        assert!(!err.is_permanent() && !err.token_rejected());
+    }
+}
+
+#[tokio::test]
 async fn rejected_refresh_token_is_permanent_and_leaves_the_file_alone() {
     let rig = Rig::new().await;
     *rig.http.token_reply.lock().unwrap() = (403, fixture("token_invalid_grant.json"));
