@@ -10,13 +10,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-      - name: Imports and CLI
-        run: YOTO_CLIENT_ID=ci python -m yoto_sleeptimer check
+      - name: Install the Rust version the Dockerfile names
+        run: |
+          version="$(sed -n 's/^FROM .*rust:\([0-9.]*\)-.*/\1/p' Dockerfile)"
+          test -n "$version"
+          rustup toolchain install "$version" --profile minimal --component rustfmt,clippy
+          rustup default "$version"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Command line
+        run: YOTO_CLIENT_ID=ci cargo run --locked -- check
   docker:
     runs-on: ubuntu-latest
     steps:
@@ -29,3 +33,10 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: false
+      - name: Run both images as an ordinary user
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --load -t "yoto-sleeptimer:$arch" .
+            docker run --rm --platform "linux/$arch" --user 12345:12345 \
+              -e YOTO_CLIENT_ID=ci "yoto-sleeptimer:$arch" check
+          done

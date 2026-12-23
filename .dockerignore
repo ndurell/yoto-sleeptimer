@@ -3,6 +3,6 @@
 .env
 data/
 .refresh_token
+target/
 tests/
-__pycache__/
 *.md

@@ -1,0 +1,25 @@
+{
+  "devices": [
+    {
+      "deviceId": "player-1",
+      "name": "Bedroom",
+      "description": "",
+      "online": true,
+      "releaseChannel": "general",
+      "deviceType": "v3e",
+      "deviceFamily": "v3",
+      "deviceGroup": "",
+      "generation": "gen3",
+      "formFactor": "standard",
+      "hasUserGivenName": true
+    },
+    {
+      "deviceId": "player-2",
+      "name": "Playroom",
+      "online": false,
+      "deviceType": "minie",
+      "deviceFamily": "mini",
+      "someFieldYotoAddsLater": {"nested": [1, 2, 3]}
+    }
+  ]
+}

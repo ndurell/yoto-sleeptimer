@@ -8,9 +8,9 @@ if nobody remembers to set a timer at bedtime. A timer someone sets by hand
 in the Yoto app is left alone whenever the player reports it (see
 [How it works](#how-it-works) for the one exception).
 
-It's a small Python service that runs all the time on something that's
+It's a small Rust program that runs all the time on something that's
 always on, like a home server, a NAS, a mini PC or a Raspberry Pi. It runs in Docker
-(recommended) or as plain Python.
+(recommended) or on its own.
 
 ```
 2026-11-24 19:42:10 INFO Watching 2 player(s): Bedroom (y1a2b3...), Playroom (y4d5e6...)
@@ -19,8 +19,20 @@ always on, like a home server, a NAS, a mini PC or a Raspberry Pi. It runs in Do
 ```
 
 > This is an unofficial community project. It is not made by or affiliated
-> with Yoto. It uses Yoto's public developer API through the community
-> [`yoto_api`](https://github.com/cdnninja/yoto_api) library.
+> with Yoto. The live connection's addresses, topics and message formats come
+> from the community [`yoto_api`](https://github.com/cdnninja/yoto_api)
+> library, which did the hard work of figuring them out.
+
+**Using the Python version?** See
+[Updating from the Python version](#updating-from-the-python-version).
+With Docker it's the usual two commands, and your settings and sign-in are kept.
+
+> **What has been tested:** the Rust version's automated tests run against
+> local stand-ins for Yoto's servers, not the real ones. That covers sign-in,
+> token refresh, the player list, live events, and the timer and volume
+> commands. The stand-ins don't cover the secure WebSocket connection
+> itself. If something doesn't work with your real account, please
+> [open an issue](https://github.com/ndurell/yoto-sleeptimer/issues).
 
 ## Contents
 
@@ -33,6 +45,7 @@ always on, like a home server, a NAS, a mini PC or a Raspberry Pi. It runs in Do
   4. [Start it](#4-start-it)
 - [Settings](#settings)
 - [Day-to-day](#day-to-day)
+- [Updating from the Python version](#updating-from-the-python-version)
 - [Running without Docker](#running-without-docker)
 - [Adding it to an existing Docker Compose setup](#adding-it-to-an-existing-docker-compose-setup)
 - [Moving from an older Yoto app](#moving-from-an-older-yoto-app-no-scopes-or-device-code)
@@ -55,7 +68,9 @@ always on, like a home server, a NAS, a mini PC or a Raspberry Pi. It runs in Do
    their timer state still get timers. The trade-off: in the rare case that
    a player has a timer set in the app but doesn't report it within those
    20 seconds, that timer is replaced with the automatic one. Connected
-   players normally report within a few seconds.
+   players normally report within a few seconds. A player that never
+   reports gets one timer each time it starts playing, and a new one if
+   the connection to Yoto drops or the player goes offline in between.
 4. It won't set a timer on the same player again for 2 minutes (one press
    of play can send a burst of events), and it never replaces a timer the
    player has reported as running.
@@ -82,7 +97,7 @@ again after the timer ran out, a fresh timer is set.
   curl -fsSL https://get.docker.com | sh
   sudo usermod -aG docker $USER   # then log out and back in
   ```
-  Or **Python 3.10+** if you'd rather [skip Docker](#running-without-docker).
+  Or a **Rust toolchain** if you'd rather [skip Docker](#running-without-docker).
 - About 15 minutes for setup.
 
 ## Setup
@@ -193,6 +208,9 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+The first build compiles the program, which takes a few minutes (longer on
+a Raspberry Pi). Later ones reuse most of that work.
+
 You should see `Watching N player(s)` and then `Connected; waiting for
 playback.` Press play on a player (with no sleep timer set) and within a
 few seconds the log shows `Armed 90-min sleep timer on ...`. In the Yoto app
@@ -225,6 +243,8 @@ All settings go in `.env`. After changing one, run
 | `CONNECT_TIMEOUT_SECONDS` | `180` | Give up on a stuck connection attempt after this long and retry. |
 | `YOTO_REDIRECT_URI` | `http://127.0.0.1:8787/callback` | Login only. Must match the callback URL registered on your Yoto app. |
 | `YOTO_SCOPES` | `openid profile offline_access family:devices:view family:devices:control` | Login only. OAuth scopes to request. Yoto grants a token only the scopes asked for here, so keep the device ones. |
+| `LOGIN_BIND` | `127.0.0.1` (`0.0.0.0` in Docker) | Login only. The address `login` listens on for the callback. In Docker the published port (`-p 127.0.0.1:8787:8787`) decides who can reach it. |
+| `YOTO_MQTT_HOST`, `YOTO_MQTT_AUTHORIZER` | built in | Yoto's live-event server and its login method. Only needed if Yoto changes them before this project catches up. That server is sent your access token, so only enter one that belongs to Yoto. |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Where the refresh token is kept. |
 
 To check your settings without starting anything:
@@ -258,22 +278,57 @@ Your `.env` and `data/` are never touched by updates.
 at once: they'd both rotate the same refresh token and one would end up
 signed out.
 
+## Updating from the Python version
+
+This program was written in Python up to version 1. Settings, `.env`, the
+`data/` folder, the saved sign-in and the `docker compose` commands are all
+the same, so you don't need to change settings or sign in again.
+
+**With Docker**, update as usual:
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+The same goes if it's one service in a bigger compose file: update the
+subfolder and rebuild. The image is built for 64-bit Intel/AMD and 64-bit ARM
+only. On a 32-bit system, such as 32-bit Raspberry Pi OS, the build stops with
+"unsupported architecture". Stay on the last Python commit there (see "To go
+back" below).
+
+**Without Docker**, there's no Python program to start any more. Build the
+new one as in [Running without Docker](#running-without-docker), and in your
+systemd service change only the `ExecStart` line. You can then delete
+`.venv`.
+
+**To go back**, check out the last Python commit and rebuild. Both versions
+use the same token file, so just never run them at the same time:
+
+```bash
+git checkout f9dcfb2
+docker compose up -d --build
+```
+
 ## Running without Docker
 
-You need Python 3.10 or newer.
+You need Linux and a [Rust toolchain](https://rustup.rs), version
+1.89 or newer, plus a C compiler (`sudo apt install build-essential` on
+Debian, Ubuntu and Raspberry Pi OS). macOS should work too, but isn't tested;
+on Windows, use Docker.
 
 ```bash
 git clone https://github.com/ndurell/yoto-sleeptimer.git
 cd yoto-sleeptimer
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+cargo build --release --locked
 cp .env.example .env        # then set YOTO_CLIENT_ID and TZ
-.venv/bin/python -m yoto_sleeptimer login
-.venv/bin/python -m yoto_sleeptimer run
+./target/release/yoto-sleeptimer login
+./target/release/yoto-sleeptimer run
 ```
 
 The program reads `.env` from the folder you run it in, and keeps the token
-in `./data/.refresh_token`. `PUID` / `PGID` are ignored outside Docker.
+in `./data/.refresh_token`. `PUID` / `PGID` are ignored outside Docker. To
+update, run `git pull` and the `cargo build` line again, then restart it.
 
 To keep it running on Linux, use a systemd service, for example
 `/etc/systemd/system/yoto-sleeptimer.service` (adjust the user and paths):
@@ -287,7 +342,7 @@ After=network-online.target
 [Service]
 User=youruser
 WorkingDirectory=/home/youruser/yoto-sleeptimer
-ExecStart=/home/youruser/yoto-sleeptimer/.venv/bin/python -m yoto_sleeptimer run
+ExecStart=/home/youruser/yoto-sleeptimer/target/release/yoto-sleeptimer run
 Restart=always
 RestartSec=30
 
@@ -313,6 +368,7 @@ services:
     image: yoto-sleeptimer:local
     container_name: yoto-sleeptimer
     restart: unless-stopped
+    stop_grace_period: 40s   # time to save a new token when stopped
     user: "${PUID:-1000}:${PGID:-1000}"
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
@@ -405,10 +461,11 @@ callback URL on your Yoto app must be exactly
 offline access / refresh tokens. Enable it in the Yoto developer dashboard
 and sign in again.
 
-**The token stopped working (`Refresh token invalid` over and over)**: it
+**The token stopped working (`Yoto rejected the refresh token`)**: it
 was revoked (for example you changed your Yoto password), expired after a
 long time switched off, or a second copy of the service rotated it. Sign in
-again with `login --force` and restart: `docker compose restart`.
+again with `login --force` and restart: `docker compose restart`. Until you
+do, it only tries again every 5 minutes.
 
 **It worked for months and then stopped, around or after 30 November
 2026**, or sign-in fails with an error about the client or scopes not being
@@ -442,7 +499,7 @@ the names it found. Use one of those exactly (case doesn't matter).
 - Set `LOG_LEVEL=DEBUG`, `docker compose up -d`, press play, and look at
   `docker compose logs`.
 
-**`Live connection dropped` / `timed out` now and then**: normal on home
+**`Watcher stopped: MQTT connection` now and then**: normal on home
 internet; it reconnects by itself after `RETRY_SECONDS`. It's only a
 problem if it never gets back to `Connected`.
 
@@ -463,34 +520,48 @@ problem if it never gets back to `Connected`.
 ## Development
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m unittest discover -s tests -v
+cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 docker build -t yoto-sleeptimer:dev .
 ```
 
 Layout:
 
 ```
-yoto_sleeptimer/
-  __main__.py     command line: run (default), login, check
-  config.py       settings from environment variables / .env
-  logic.py        pure decision logic: should_arm, active hours, player filter
-  watcher.py      Yoto connection, event handling, reconnect loop
-  login.py        browser sign-in (OAuth Authorization Code + PKCE)
-  token_store.py  atomic, private refresh-token file
-tests/            unit tests; no network, no Yoto account needed
+src/
+  main.rs         command line: run (default), login, check
+  config.rs       settings from environment variables / .env
+  watcher.rs      pure decision logic: should_arm, active hours
+  state.rs        what each player last reported, merged from partial updates
+  run.rs          one watch session: refresh, list players, listen, set timers
+  login.rs        browser sign-in (OAuth Authorization Code + PKCE)
+  log.rs          log lines
+  yoto/           everything that knows Yoto's addresses and message formats,
+                  and the atomic, private refresh-token file
+tests/            whole sessions against local stand-ins; no network, no Yoto
+                  account needed
 ```
 
-The decision of *when* to set a timer lives in `logic.py` and has no
-network code, so it's easy to change and test. GitHub Actions runs the
-tests and builds the image for `amd64` and `arm64` (ARM boards, Apple Silicon) on every
-pull request.
+The decision of *when* to set a timer lives in `watcher.rs` and has no
+network code, so it's easy to change and test. The Dockerfile names the Rust
+version, and GitHub Actions uses the same one to check formatting, run the
+linter and the tests, and build and start the image for `amd64` and `arm64`
+(ARM boards, Apple Silicon) on every pull request.
 
-Library versions are pinned in `requirements.txt`. Yoto's API changes from
-time to time; if things break after an upgrade of `yoto_api`, the tests
-under `tests/` and a `DRY_RUN=1` run are the quickest way to check.
+Library versions are pinned in `Cargo.lock`. Yoto's API changes from time to
+time. When it does, `src/yoto/` is the part to fix, the samples in
+`tests/fixtures/` show the message shapes it expects, and a `DRY_RUN=1` run is
+the quickest way to check against real players.
 
 Issues and pull requests are welcome.
+
+## Credits
+
+The API endpoints, event topics, message formats and volume steps are based on
+[`yoto_api`](https://github.com/cdnninja/yoto_api) by cdnninja and its
+contributors (version 4.5.1). The Python version of this project used that
+library directly.
 
 ## License
 
