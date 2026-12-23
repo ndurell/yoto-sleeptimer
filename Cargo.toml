@@ -1,0 +1,22 @@
+[package]
+name = "yoto-sleeptimer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Arm a sleep timer whenever a Yoto player starts playing without one (Rust port)."
+
+# No unsafe. One long-lived MQTT connection plus two REST calls per connect.
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider", "websocket"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"
+bytes = "1"
