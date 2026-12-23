@@ -241,9 +241,9 @@ impl Runtime {
                         if let Some(max) = max {
                             volume_max.insert(device_id.clone(), max);
                         }
-                        if patch.is_empty() {
-                            continue;
-                        }
+                        // Decide on every message, even one about something
+                        // else: the cooldown may be over by now, or
+                        // ACTIVE_HOURS may have begun.
                         let state = players.merge(&device_id, patch, Instant::now());
                         debug!("{name}: {patch:?} -> {state:?}");
                         self.evaluate(&conn, &players, &volume_max, &mut arms, &device_id, name);

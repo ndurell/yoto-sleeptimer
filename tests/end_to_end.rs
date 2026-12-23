@@ -313,6 +313,21 @@ async fn a_player_back_online_is_asked_for_a_full_report() {
 }
 
 #[tokio::test]
+async fn any_message_after_the_cooldown_can_arm() {
+    let rig = Rig::new().await;
+    let task = spawn(rig.runtime(&[("REARM_COOLDOWN_SECONDS", "1")]));
+    rig.connected().await;
+    rig.broker
+        .publish(P1_EVENTS, &fixture("mqtt/events_full.json"));
+    wait_for("the first arm", WAIT, || rig.arms().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    rig.broker
+        .publish(P1_EVENTS, &fixture("mqtt/events_volume_only.json"));
+    wait_for("the second arm", WAIT, || rig.arms().len() == 2).await;
+    task.abort();
+}
+
+#[tokio::test]
 async fn volume_is_set_once_with_the_timer() {
     let rig = Rig::new().await;
     let task = spawn(rig.runtime(&[("VOLUME_PERCENT", "30")]));
